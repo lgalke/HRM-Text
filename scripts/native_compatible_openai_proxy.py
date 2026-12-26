@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import asynccontextmanager
+import hashlib
 import json
 import re
 import time
@@ -20,12 +22,17 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18081)
+    parser.add_argument("--fd", type=int, help="Inherited listening socket reserved by the scheduler")
     parser.add_argument("--target-base-url", required=True, help="Target OpenAI base URL, e.g. http://127.0.0.1:9700/v1")
     parser.add_argument("--model-name", required=True, help="Model name exposed by this proxy")
     parser.add_argument("--target-model-name", default=None, help="Model name served by the target; defaults to --model-name")
     parser.add_argument("--api-key", default="inspectai")
     parser.add_argument("--log-jsonl", type=Path, default=None)
+    parser.add_argument("--generations-jsonl", type=Path, help="Append paired request and response records for offline evaluation")
     parser.add_argument("--timeout", type=float, default=600.0)
+    parser.add_argument("--prompt-tokenizer", type=Path)
+    parser.add_argument("--prompt-chat-template", type=Path)
+    parser.add_argument("--max-context", type=int)
     parser.add_argument(
         "--gemma-native-bfcl-tools",
         action="store_true",
@@ -80,6 +87,58 @@ def normalize_stop(stop: Any) -> Any:
     if stop == []:
         return None
     return stop
+
+
+def fit_native_prompt(payload, tokenizer, template, max_context):
+    """Opt-in input truncation; keep template, input head/tail and output budget."""
+    output_tokens = payload.get("max_tokens")
+    if not isinstance(output_tokens, int) or not 0 < output_tokens < max_context:
+        raise ValueError("Explicit output budget must be positive and below context length")
+    budget = max_context - output_tokens
+
+    def count(messages):
+        rendered = tokenizer.apply_chat_template(messages, chat_template=template,
+                   tokenize=False, add_generation_prompt=True)
+        return len(tokenizer.encode(rendered, add_special_tokens=False))
+
+    original = count(payload['messages'])
+    if original <= budget:
+        return payload, None
+    messages = payload['messages']
+    if payload.get('tools') or len(messages) != 1 or messages[0]['role'] != 'user':
+        raise ValueError('Cannot truncate structured tool or multi-message prompts')
+    content = messages[0]['content']
+    ids = tokenizer.encode(content, add_special_tokens=False)
+
+    def candidate(keep):
+        head = (keep + 1) // 2
+        tail = keep // 2
+        text = tokenizer.decode(ids[:head], skip_special_tokens=False)
+        text += '\n[...]\n'
+        if tail:
+            text += tokenizer.decode(ids[-tail:], skip_special_tokens=False)
+        return [{'role': 'user', 'content': text}]
+
+    best = candidate(0)
+    if count(best) > budget:
+        raise ValueError('Output budget leaves no room for the chat template')
+    low, high = 0, len(ids) - 1
+    while low <= high:
+        keep = (low + high) // 2
+        trial = candidate(keep)
+        if count(trial) <= budget:
+            best = trial
+            low = keep + 1
+        else:
+            high = keep - 1
+    retained = count(best)
+    assert retained + output_tokens <= max_context
+    return {**payload, 'messages': best}, {
+        'policy': 'native_head_tail_v1', 'original_prompt_tokens': original,
+        'retained_prompt_tokens': retained, 'max_tokens': output_tokens,
+        'max_context': max_context,
+        'original_content_sha256': hashlib.sha256(content.encode()).hexdigest(),
+    }
 
 
 def as_openai_tool(function: dict[str, Any]) -> dict[str, Any]:
@@ -295,10 +354,76 @@ def adapt_bfcl_response(response: dict[str, Any]) -> tuple[dict[str, Any], bool]
     return response, changed
 
 
+def is_vllm_tool_parser_coercion_error(exc: HTTPException) -> bool:
+    if exc.status_code != 400:
+        return False
+    detail = str(exc.detail)
+    return (
+        "cannot convert float infinity to integer" in detail
+        or "OverflowError" in detail and "coerce_to_schema_type" in detail
+    )
+
+
+def invalid_bfcl_tool_response(model_name: str, reason: str) -> dict[str, Any]:
+    """Return a valid OpenAI response for a malformed native tool generation.
+
+    vLLM's native Gemma tool parser can raise a 400 if the model emits a tool
+    argument such as Infinity for an integer field. That is a model error for
+    BFCL scoring, not an infrastructure failure. Returning a syntactically
+    valid empty tool-call answer lets the benchmark score the item as wrong
+    while allowing the dataset run to continue.
+    """
+    return {
+        "id": f"chatcmpl-proxy-invalid-{uuid.uuid4().hex}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model_name,
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "tool_calls": [],
+                            "invalid_generation": reason,
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        },
+    }
+
+
 def make_app(args: argparse.Namespace) -> FastAPI:
-    app = FastAPI(title="Native-compatible OpenAI proxy for HRM")
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        async with httpx.AsyncClient(
+            timeout=args.timeout,
+            limits=httpx.Limits(max_connections=None, max_keepalive_connections=1024),
+        ) as client:
+            app.state.target_client = client
+            yield
+
+    app = FastAPI(title="Native-compatible OpenAI proxy for HRM", lifespan=lifespan)
     target_base = args.target_base_url.rstrip("/")
     target_model = args.target_model_name or args.model_name
+    prompt_tokenizer = None
+    prompt_template = None
+    if getattr(args, 'prompt_tokenizer', None):
+        if not args.prompt_chat_template or not args.max_context:
+            raise ValueError('Prompt fitting requires tokenizer, chat template and context length')
+        from transformers import AutoTokenizer
+        prompt_tokenizer = AutoTokenizer.from_pretrained(args.prompt_tokenizer, local_files_only=True)
+        prompt_template = args.prompt_chat_template.read_text()
     if args.log_jsonl is not None:
         args.log_jsonl.parent.mkdir(parents=True, exist_ok=True)
 
@@ -308,14 +433,24 @@ def make_app(args: argparse.Namespace) -> FastAPI:
         with args.log_jsonl.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
 
+    archive = getattr(args, "generations_jsonl", None)
+    if archive:
+        archive.parent.mkdir(parents=True, exist_ok=True)
+
+    def save_generation(incoming, outgoing, raw, response):
+        if archive:
+            record = dict(time=time.time(), incoming=incoming, outgoing=outgoing,
+                          raw_response=raw, response=response)
+            with archive.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
     async def post_json(endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
         try:
-            async with httpx.AsyncClient(timeout=args.timeout) as client:
-                response = await client.post(
-                    f"{target_base}{endpoint}",
-                    json=payload,
-                    headers={"Authorization": f"Bearer {args.api_key}"},
-                )
+            response = await app.state.target_client.post(
+                f"{target_base}{endpoint}",
+                json=payload,
+                headers={"Authorization": f"Bearer {args.api_key}"},
+            )
             if response.status_code >= 400:
                 raise HTTPException(status_code=response.status_code, detail=response.text)
             return response.json()
@@ -337,6 +472,7 @@ def make_app(args: argparse.Namespace) -> FastAPI:
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> dict[str, Any]:
         incoming = await request.json()
+        preparation_started = time.perf_counter()
         if incoming.get("model") not in {args.model_name, f"openai/{args.model_name}"}:
             raise HTTPException(status_code=404, detail=f"Unknown model: {incoming.get('model')}")
         prompt = messages_to_prompt(incoming.get("messages", []))
@@ -367,19 +503,46 @@ def make_app(args: argparse.Namespace) -> FastAPI:
         if stop is not None:
             outgoing["stop"] = stop
 
+        context_fit = None
+        if prompt_tokenizer is not None:
+            try:
+                outgoing, context_fit = fit_native_prompt(
+                    outgoing, prompt_tokenizer, prompt_template, args.max_context)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         log_record(
             {
                 "time": time.time(),
                 "endpoint": "/v1/chat/completions",
+                "preparation_seconds": time.perf_counter() - preparation_started,
                 "stripped_keys": sorted(set(incoming) - set(outgoing) - {"messages", "max_completion_tokens"}),
                 "incoming_keys": sorted(incoming),
                 "gemma_native_bfcl_tools": bfcl_tools is not None,
                 "gemma_native_bfcl_tools_as_text": bool(bfcl_tools is not None and args.gemma_native_bfcl_tools_as_text),
                 "bfcl_tool_count": len(bfcl_tools or []),
+                "context_fit": context_fit,
                 "outgoing": outgoing,
             }
         )
-        response = await post_json("/chat/completions", outgoing)
+        try:
+            response = await post_json("/chat/completions", outgoing)
+        except HTTPException as exc:
+            if bfcl_tools is not None and is_vllm_tool_parser_coercion_error(exc):
+                response = invalid_bfcl_tool_response(args.model_name, "vllm_tool_parser_coercion_error")
+                log_record(
+                    {
+                        "time": time.time(),
+                        "endpoint": "/v1/chat/completions",
+                        "gemma_native_bfcl_parser_error_coerced_to_invalid": True,
+                        "status_code": exc.status_code,
+                        "detail": str(exc.detail)[:1000],
+                        "response_id": response.get("id"),
+                    }
+                )
+            else:
+                raise
+        raw = json.loads(json.dumps(response)) if archive else None
         response["model"] = args.model_name
         if bfcl_tools is not None:
             response, changed = adapt_bfcl_response(response)
@@ -391,6 +554,7 @@ def make_app(args: argparse.Namespace) -> FastAPI:
                     "response_id": response.get("id"),
                 }
             )
+        save_generation(incoming, outgoing, raw, response)
         return response
 
     @app.post("/v1/completions")
@@ -420,7 +584,9 @@ def make_app(args: argparse.Namespace) -> FastAPI:
             }
         )
         response = await post_json("/completions", outgoing)
+        raw = response.copy()
         response["model"] = args.model_name
+        save_generation(incoming, outgoing, raw, response)
         return response
 
     return app
@@ -428,7 +594,7 @@ def make_app(args: argparse.Namespace) -> FastAPI:
 
 def main() -> None:
     args = parse_args()
-    uvicorn.run(make_app(args), host=args.host, port=args.port, log_level="info")
+    uvicorn.run(make_app(args), host=args.host, port=args.port, fd=args.fd, log_level="info")
 
 
 if __name__ == "__main__":

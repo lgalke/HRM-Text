@@ -44,6 +44,9 @@ def parse_metrics(path: Path, benchmark: str) -> dict[str, float]:
 
 def compute_merged(paths: list[Path], benchmark: str) -> dict[str, float]:
     parsed = [parse_metrics(path, benchmark) for path in paths]
+    if benchmark == "MMLU":
+        return compute_merged_mmlu(parsed)
+
     total_n = int(sum(int(metrics["n"]) for metrics in parsed))
     if total_n <= 0:
         raise ValueError(f"No {benchmark} samples found.")
@@ -61,6 +64,39 @@ def compute_merged(paths: list[Path], benchmark: str) -> dict[str, float]:
             denom += n
         if denom:
             merged[key] = numer / denom
+    return merged
+
+
+def compute_merged_mmlu(parsed: list[dict[str, float]]) -> dict[str, float]:
+    """Merge MMLU by subject rather than treating its macro ``n`` as samples."""
+    subjects = sorted(
+        key.removeprefix("n_")
+        for metrics in parsed
+        for key in metrics
+        if key.startswith("n_")
+    )
+    subjects = sorted(set(subjects))
+    if not subjects:
+        raise ValueError("No MMLU subject metrics found.")
+
+    merged: dict[str, float] = {"n": float(len(subjects))}
+    for subject in subjects:
+        n_key = f"n_{subject}"
+        total_n = int(sum(int(metrics.get(n_key, 0)) for metrics in parsed))
+        if total_n <= 0:
+            raise ValueError(f"No MMLU samples found for subject {subject!r}.")
+        merged[n_key] = float(total_n)
+        for prefix in ("acc", "invalid"):
+            key = f"{prefix}_{subject}"
+            numerator = sum(
+                metrics[key] * int(metrics.get(n_key, 0))
+                for metrics in parsed
+                if key in metrics
+            )
+            merged[key] = numerator / total_n
+
+    for prefix in ("acc", "invalid"):
+        merged[prefix] = sum(merged[f"{prefix}_{subject}"] for subject in subjects) / len(subjects)
     return merged
 
 
@@ -83,6 +119,7 @@ def main() -> None:
     logged_metrics = {f"{metric_prefix}/{key}": value for key, value in metrics.items()}
     payload: dict[str, Any] = {
         "epoch": args.epoch,
+        "step": args.step,
         "num_samples": int(metrics["n"]),
         "metrics": logged_metrics,
         "inputs": [str(path) for path in args.logs],
@@ -94,31 +131,40 @@ def main() -> None:
     print(json.dumps(payload, indent=2, sort_keys=True))
 
     if args.log_wandb:
-        if not (args.project and args.run_id and args.run_name):
-            raise ValueError("--project, --run-id, and --run-name are required with --log-wandb.")
-        import wandb
+        try:
+            from wandb_writer_lock import wandb_writer_lock
+        except ModuleNotFoundError:
+            from scripts.wandb_writer_lock import wandb_writer_lock
 
-        run = wandb.init(project=args.project, id=args.run_id, name=args.run_name, resume="allow")
-        assert run is not None
-        epoch_key = f"{args.prefix}/epoch"
-        wandb.define_metric(epoch_key)
-        wandb.define_metric(f"{args.prefix}/*", step_metric=epoch_key)
-        row = {epoch_key: args.epoch, **logged_metrics}
-        train_step_key = f"{args.prefix}/train_step"
-        if args.step is not None:
-            wandb.define_metric(train_step_key)
-            row[train_step_key] = args.step
-        wandb.log(row, commit=True)
-        summary = {epoch_key: args.epoch, f"{args.prefix}/last_epoch": args.epoch}
-        if args.step is not None:
-            summary[train_step_key] = args.step
-            summary[f"{args.prefix}/last_train_step"] = args.step
-        label = epoch_label(args.epoch)
-        for key, value in logged_metrics.items():
-            summary[key] = value
-            summary[f"{key}/epoch_{label}"] = value
-        run.summary.update(summary)
-        wandb.finish()
+        with wandb_writer_lock(args.run_id):
+            if not (args.project and args.run_id and args.run_name):
+                raise ValueError("--project, --run-id, and --run-name are required with --log-wandb.")
+            import wandb
+
+            run = wandb.init(project=args.project, id=args.run_id, name=args.run_name, resume="allow")
+            assert run is not None
+            epoch_key = f"{args.prefix}/epoch"
+            wandb.define_metric(epoch_key)
+            wandb.define_metric(f"{args.prefix}/*", step_metric=epoch_key)
+            row = {epoch_key: args.epoch, **logged_metrics}
+            train_step_key = f"{args.prefix}/train_step"
+            if args.step is not None:
+                wandb.define_metric(train_step_key)
+                row[train_step_key] = args.step
+            from log_dfm5_headline_averages import define_present_headline_metrics
+
+            define_present_headline_metrics(wandb, row, epoch_key=epoch_key)
+            wandb.log(row, commit=True)
+            summary = {epoch_key: args.epoch, f"{args.prefix}/last_epoch": args.epoch}
+            if args.step is not None:
+                summary[train_step_key] = args.step
+                summary[f"{args.prefix}/last_train_step"] = args.step
+            label = epoch_label(args.epoch)
+            for key, value in logged_metrics.items():
+                summary[key] = value
+                summary[f"{key}/epoch_{label}"] = value
+            run.summary.update(summary)
+            wandb.finish()
 
 
 if __name__ == "__main__":

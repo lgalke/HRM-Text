@@ -1,4 +1,97 @@
 sets:
+  hrm_danish_andersen_modernization:
+    description: "Single-task HRM Danish suite: zero-shot Andersen modernization."
+    tasks:
+      - name: dfm_evals/andersen-modernization
+        args:
+          - -T
+          - data_path=evaluation/data/andersen/pairs_chunked_val.jsonl
+          - -T
+          - max_gen_toks=1536
+    args:
+      - --model
+      - "{{target_model}}"
+      - --temperature
+      - "0"
+
+  hrm_long_context_ruler_smoke:
+    description: "Long-context smoke suite: 4K RULER NIAH and variable-tracking checks."
+    tasks:
+      - name: dfm_evals/ruler
+        args:
+          - -T
+          - variant=niah_single_1
+          - -T
+          - num_samples=4
+          - -T
+          - max_seq_length=4096
+          - -T
+          - tokenizer_backend=auto
+          - -T
+          - tokenizer_model={{target_model}}
+          - -T
+          - context_buffer_tokens=256
+      - name: dfm_evals/ruler
+        args:
+          - -T
+          - variant=vt
+          - -T
+          - num_samples=4
+          - -T
+          - max_seq_length=4096
+          - -T
+          - tokenizer_backend=auto
+          - -T
+          - tokenizer_model={{target_model}}
+          - -T
+          - context_buffer_tokens=256
+    args:
+      - --model
+      - "{{target_model}}"
+      - --temperature
+      - "0"
+
+  hrm_long_context_ruler_8k:
+    description: "Full 8K RULER suite: 13 variants with 32 deterministic samples each."
+    tasks:
+      - name: dfm_evals/ruler
+        args: [-T, variant=niah_single_1]
+      - name: dfm_evals/ruler
+        args: [-T, variant=niah_single_2]
+      - name: dfm_evals/ruler
+        args: [-T, variant=niah_single_3]
+      - name: dfm_evals/ruler
+        args: [-T, variant=niah_multikey_1]
+      - name: dfm_evals/ruler
+        args: [-T, variant=niah_multikey_2]
+      - name: dfm_evals/ruler
+        args: [-T, variant=niah_multikey_3]
+      - name: dfm_evals/ruler
+        args: [-T, variant=niah_multivalue]
+      - name: dfm_evals/ruler
+        args: [-T, variant=niah_multiquery]
+      - name: dfm_evals/ruler
+        args: [-T, variant=vt]
+      - name: dfm_evals/ruler
+        args: [-T, variant=cwe]
+      - name: dfm_evals/ruler
+        args: [-T, variant=fwe]
+      - name: dfm_evals/ruler
+        args: [-T, variant=qa_1]
+      - name: dfm_evals/ruler
+        args: [-T, variant=qa_2]
+    args:
+      - --model
+      - "{{target_model}}"
+      - --temperature
+      - "0"
+      - -T
+      - num_samples=32
+      - -T
+      - max_seq_length=8192
+      - -T
+      - context_buffer_tokens=256
+
   hrm_danish_danish_citizen_tests:
     description: "Single-task HRM Danish suite: Danish citizen tests."
     tasks:
@@ -137,6 +230,122 @@ sets:
       - --temperature
       - "0"
 
+  hrm_long_context_govreport:
+    description: "Long-context English GovReport subset with 24K-30K character documents."
+    tasks:
+      - name: dfm_evals/govreport_long
+        args:
+          - -T
+          - min_report_chars=24000
+          - -T
+          - max_report_chars=30000
+          - -T
+          - max_samples=512
+          - -T
+          - max_gen_toks=512
+    args:
+      - --model
+      - "{{target_model}}"
+      - --temperature
+      - "0"
+
+  hrm_long_context_longbench_en:
+    description: "Long-context English LongBench and LongBench-E examples."
+    tasks:
+      - name: dfm_evals/longbench_en
+        args:
+          - -T
+          - max_examples=5000
+    args:
+      - --model
+      - "{{target_model}}"
+      - --temperature
+      - "0"
+
+  hrm_long_context_longalign_en:
+    description: "Long-context English LongAlign instruction examples."
+    tasks:
+      - name: dfm_evals/longalign
+        args:
+          - -T
+          - language=en
+          - -T
+          - max_examples=5000
+    args:
+      - --model
+      - "{{target_model}}"
+      - --temperature
+      - "0"
+
+  hrm_long_context_longalign_da:
+    description: "Long-context Danish LongAlign examples, if present."
+    tasks:
+      - name: dfm_evals/longalign
+        args:
+          - -T
+          - language=da
+          - -T
+          - max_examples=5000
+    args:
+      - --model
+      - "{{target_model}}"
+      - --temperature
+      - "0"
+
+  hrm_long_context_marathon:
+    description: "Marathon long-context multiple-choice format probe."
+    tasks:
+      - name: dfm_evals/marathon
+        args:
+          - -T
+          - max_examples=5000
+    args:
+      - --model
+      - "{{target_model}}"
+      - --temperature
+      - "0"
+
+  hrm_long_context_qmsum:
+    description: "Long-context English QMSum meeting summarization."
+    tasks:
+      - name: dfm_evals/qmsum_cleaned
+        args:
+          - -T
+          - max_examples=5000
+    args:
+      - --model
+      - "{{target_model}}"
+      - --temperature
+      - "0"
+
+  hrm_long_context_danish_summarization_eur_lex:
+    description: "Long-context Danish EUR-Lex summarization."
+    tasks:
+      - name: dfm_evals/danish_summarization_eur_lex
+        args:
+          - -T
+          - max_examples=5000
+    args:
+      - --model
+      - "{{target_model}}"
+      - --temperature
+      - "0"
+
+  hrm_long_context_danish_summarization:
+    description: "Long-context Danish NordjyllandNews summarization subset."
+    tasks:
+      - name: dfm_evals/danish_summarization
+        args:
+          - -T
+          - dataset_config=nordjylland
+          - -T
+          - max_examples=5000
+    args:
+      - --model
+      - "{{target_model}}"
+      - --temperature
+      - "0"
+
   hrm_summarization_nordjyllandnews:
     description: "Single-task HRM summarization suite: NordjyllandNews."
     tasks:
@@ -180,6 +389,269 @@ sets:
         args:
           - -T
           - sandbox=local
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  # ── MC9 individual tasks ──────────────────────────────────────────────
+
+  hrm_mc9_arc_easy:
+    description: "Single-task MC9 suite: ARC-Easy."
+    tasks:
+      - inspect_evals/arc_easy
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  hrm_mc9_arc_challenge:
+    description: "Single-task MC9 suite: ARC-Challenge."
+    tasks:
+      - inspect_evals/arc_challenge
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  hrm_mc9_boolq:
+    description: "Single-task MC9 suite: BoolQ."
+    tasks:
+      - inspect_evals/boolq
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  hrm_mc9_commonsense_qa:
+    description: "Single-task MC9 suite: CommonsenseQA."
+    tasks:
+      - inspect_evals/commonsense_qa
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  hrm_mc9_hellaswag:
+    description: "Single-task MC9 suite: HellaSwag."
+    tasks:
+      - inspect_evals/hellaswag
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  hrm_mc9_piqa_en:
+    description: "Single-task MC9 suite: PIQA (English)."
+    tasks:
+      - inspect_evals/piqa
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  hrm_mc9_winogrande:
+    description: "Single-task MC9 suite: WinoGrande (0-shot)."
+    tasks:
+      - name: inspect_evals/winogrande
+        args:
+          - -T
+          - fewshot=false
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  hrm_mc9_openbookqa:
+    description: "Single-task MC9 suite: OpenBookQA."
+    tasks:
+      - dfm_evals/openbookqa
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  hrm_mc9_socialiqa:
+    description: "Single-task MC9 suite: SocialIQa."
+    tasks:
+      - dfm_evals/socialiqa
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  # ── Gen5 individual tasks ─────────────────────────────────────────────
+
+  hrm_gen5_squad:
+    description: "Single-task Gen5 suite: SQuAD."
+    tasks:
+      - dfm_evals/squad
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  hrm_gen5_drop:
+    description: "Single-task Gen5 suite: DROP (0-shot)."
+    tasks:
+      - name: dfm_evals/drop
+        args:
+          - -T
+          - fewshot=false
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  hrm_gen5_coqa:
+    description: "Single-task Gen5 suite: CoQA."
+    tasks:
+      - dfm_evals/coqa
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  hrm_gen5_nq_open:
+    description: "Single-task Gen5 suite: NQ-Open."
+    tasks:
+      - dfm_evals/nq_open
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  hrm_gen5_triviaqa:
+    description: "Single-task Gen5 suite: TriviaQA."
+    tasks:
+      - dfm_evals/triviaqa
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  # ── Code4 individual tasks ────────────────────────────────────────────
+
+  hrm_code4_humaneval_plus:
+    description: "Single-task Code4 suite: HumanEval+ (local sandbox)."
+    tasks:
+      - name: dfm_evals/humaneval_plus
+        args:
+          - -T
+          - sandbox=local
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  hrm_code4_mbpp:
+    description: "Single-task Code4 suite: MBPP (local sandbox)."
+    tasks:
+      - name: dfm_evals/mbpp
+        args:
+          - -T
+          - sandbox=local
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  hrm_code4_mbpp_plus:
+    description: "Single-task Code4 suite: MBPP+ (local sandbox)."
+    tasks:
+      - name: dfm_evals/mbpp_plus
+        args:
+          - -T
+          - sandbox=local
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  # ── FlexOlmo extras ───────────────────────────────────────────────────
+
+  hrm_flex_mmlu_pro:
+    description: "Single-task FlexOlmo extra suite: MMLU-Pro."
+    tasks:
+      - dfm_evals/mmlu_pro
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  hrm_flex_agieval:
+    description: "Single-task FlexOlmo extra suite: AGIEval."
+    tasks:
+      - dfm_evals/agieval
+    args:
+      - --model
+      - "{{target_model}}"
+      - --sample-shuffle
+      - "4242"
+      - --temperature
+      - "0"
+
+  hrm_flex_bbh:
+    description: "Single-task FlexOlmo extra suite: BBH."
+    tasks:
+      - dfm_evals/bbh
     args:
       - --model
       - "{{target_model}}"

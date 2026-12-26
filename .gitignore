@@ -2,13 +2,38 @@
 .vscode/
 # WandB
 /wandb/
-# datasets
-/data/
-# checkpoints
-/checkpoints/
+# datasets (directory or worktree symlink)
+/data
+# checkpoints (directory or worktree symlink)
+/checkpoints
 # old
 /old/
 /experimental/
+
+# Checkpoints & exports
+/exports/
+/export*/
+/external/
+/hf/
+
+# Logs & temp
+/logs/
+/tmp/
+/outputs/
+tmp_*
+
+# Local evaluation campaigns and downloaded eval data
+/eval_scheduler/plans/
+/evals/
+/hellaswag-da-mini/
+
+# Synthetic & data
+/synth/
+
+# DFM8 packages (ignore for now)
+/dfm8_openhermes_da/
+/dfm8_openhermes_repaired/
+/dfm8_synthetic/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -170,3 +195,28 @@ cython_debug/
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# LaTeX build scratch files; rendered source and PDF remain tracked.
+legal/reports/*.aux
+legal/reports/*.out
+
+# Local desktop metadata, Cloudflare state, and downloaded checkpoint
+.DS_Store
+.wrangler/
+/dfm67_1150k/
+/dfm67_1150k.zip
+
+# Local source mirrors, diagnostic caches and generated evaluation outputs.
+/incoming/
+/.tmp_vocab_probe/
+/cache/
+/generations/
+/inspect/
+/evaluation/data/danish_semantic_reasoning_upstream/
+/dfm-export-context.json
+/euroeval_benchmark_results.jsonl
+/predictions.jsonl
+/proxy_payloads.jsonl
+/scored_predictions.jsonl
+/wandb_metrics.json
+/docs/reports/decision_dataset_volumes_20261021.json

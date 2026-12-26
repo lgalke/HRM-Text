@@ -1,0 +1,21 @@
+[submodule "data_io"]
+	path = data_io
+	url = https://github.com/schneiderkamplab/data_io
+[submodule "dfm-evals"]
+	path = dfm-evals
+	url = https://github.com/schneiderkamplab/dfm-evals
+[submodule "koolbardi"]
+	path = koolbardi
+	url = https://github.com/schneiderkamplab/koolbardi.git
+[submodule "fineinstructions"]
+	path = fineinstructions
+	url = https://github.com/schneiderkamplab/fineinstructions.git
+[submodule "mathagentic"]
+	path = mathagentic
+	url = https://github.com/schneiderkamplab/mathagentic.git
+[submodule "mimir"]
+	path = mimir
+	url = https://github.com/schneiderkamplab/mimir.git
+[submodule "llama.cpp"]
+	path = llama.cpp
+	url = https://github.com/schneiderkamplab/llama.cpp.git

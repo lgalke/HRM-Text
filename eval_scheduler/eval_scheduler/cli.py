@@ -14,15 +14,37 @@ from pathlib import Path
 import typer
 
 from .catalog import BatchDefaults
+from .cluster_launcher import launch_workers, stop_workers
+from .cluster_monitor import (
+    cluster_rich_renderable,
+    cluster_status_text,
+    cluster_watch,
+    read_cluster_snapshot,
+)
+from .cluster_protocol import ClusterClient, read_cluster_token
+from .cluster_runtime import ClusterCoordinator, ClusterWorker, install_signal_handlers
 from .locking import PlanLock
-from .model import JobStatus, read_plan, write_plan
-from .monitor import status_text, watch
-from .plan import PlanConfig, plan_path, save_new_plan, set_batch, summarize_plan
+from .model import Action, Job, JobStatus, plan_database, read_plan, write_plan
+from .database_cli import database_app
+from .watchdog_cli import watchdog_app
+from .monitor import rich_status_renderable, rich_watch, status_text, watch
+from .plan import (
+    PlanConfig,
+    long_context_capability,
+    plan_path,
+    save_new_plan,
+    set_batch,
+    summarize_plan,
+)
 from .runtime import Runner
 
 app = typer.Typer(help="Plan-first HRM evaluation scheduler.")
 plan_app = typer.Typer(help="Create and edit scheduler plans.")
+cluster_app = typer.Typer(help="Run and operate a fixed-membership multi-node scheduler.")
 app.add_typer(plan_app, name="plan")
+app.add_typer(cluster_app, name="cluster")
+app.add_typer(database_app, name="database")
+app.add_typer(watchdog_app, name="watchdog")
 
 
 def parse_gpus(value: str) -> list[int]:
@@ -103,12 +125,18 @@ def create_plan(
     vllm_dtype: str = typer.Option("bfloat16", help="vLLM dtype."),
     vllm_max_model_len: int = typer.Option(4096, help="vLLM --max-model-len."),
     vllm_gpu_memory_utilization: float = typer.Option(0.9, help="vLLM --gpu-memory-utilization."),
+    min_gpu_free_mib: int = typer.Option(0, min=0, help="Do not start a GPU job until effective free memory reaches this MiB."),
     vllm_attention_backend: str = typer.Option("FLASH_ATTN", help="Attention backend passed to in-process vLLM standard evals."),
     vllm_trust_remote_code: bool = typer.Option(False, help="Pass --trust-remote-code to vLLM."),
     vllm_extra_args: str = typer.Option("", help="Extra shell-style args appended to vLLM server command."),
     euroeval_max_concurrent_calls: int | None = typer.Option(None, help="Override EuroEval/LiteLLM max_concurrent_calls."),
     include_average: bool = typer.Option(True, help="Add a headline-average row after merges."),
     include_report: bool = typer.Option(True, help="Add a docs report row after averages."),
+    include_european_knowledge: bool = typer.Option(False, help="Include every EU-MMLU and 50 First Facts locale."),
+    include_ruler_smoke: bool = typer.Option(False, help="Include the legacy 4K RULER smoke row."),
+    include_ruler_8k: bool = typer.Option(False, help="Include the 416-example, 13-variant 8K RULER suite."),
+    include_govreport_long: bool = typer.Option(True, help="Include the 8K GovReport long-document evaluation."),
+    include_long_context_extras: bool = typer.Option(True, help="Include the capped LongBench, LongAlign, Marathon, QMSum, and Danish 8K evaluations."),
     log_wandb: bool = typer.Option(True, help="Log merged metrics and averages to W&B."),
     judge_model: str | None = typer.Option(None, help="Judge model for judged dfm-evals tasks."),
     judge_base_url: str | None = typer.Option(None, help="Judge base URL for judged dfm-evals tasks."),
@@ -119,6 +147,7 @@ def create_plan(
     judged_max_connections: int | None = typer.Option(None, help="Inspect max-connections for judged dfm-evals tasks."),
     judged_batch: int | None = typer.Option(16, help="Initial batch for judged DFM tasks; use none to derive from DFM batch/max-connections."),
     judged_vllm_gpu_memory_utilization: float | None = typer.Option(0.18, help="Per-judged-task vLLM GPU memory utilization; use none to inherit global vLLM setting."),
+    judged_min_gpu_free_mib: int | None = typer.Option(None, min=0, help="Per-judged-task effective free-memory gate in MiB; inherit the global gate when omitted."),
     govreport_max_report_chars: int | None = typer.Option(9000, help="GovReport max_report_chars task override; use none to rely on the dfm-evals config."),
     append: bool = typer.Option(False, help="Append this checkpoint subgraph to an existing plan."),
     force: bool = typer.Option(False, help="Overwrite an existing plan.tsv."),
@@ -175,12 +204,18 @@ def create_plan(
         vllm_dtype=vllm_dtype,
         vllm_max_model_len=vllm_max_model_len,
         vllm_gpu_memory_utilization=vllm_gpu_memory_utilization,
+        min_gpu_free_mib=min_gpu_free_mib,
         vllm_attention_backend=vllm_attention_backend,
         vllm_trust_remote_code=vllm_trust_remote_code,
         vllm_extra_args=vllm_extra_args,
         euroeval_max_concurrent_calls=euroeval_max_concurrent_calls,
         include_average=include_average,
         include_report=include_report,
+        include_european_knowledge=include_european_knowledge,
+        include_ruler_smoke=include_ruler_smoke,
+        include_ruler_8k=include_ruler_8k,
+        include_govreport_long=include_govreport_long,
+        include_long_context_extras=include_long_context_extras,
         log_wandb=log_wandb,
         judge_model=judge_model,
         judge_base_url=judge_base_url,
@@ -191,8 +226,13 @@ def create_plan(
         judged_max_connections=judged_max_connections,
         judged_batch=judged_batch,
         judged_vllm_gpu_memory_utilization=judged_vllm_gpu_memory_utilization,
+        judged_min_gpu_free_mib=judged_min_gpu_free_mib,
         govreport_max_report_chars=govreport_max_report_chars,
     )
+    if include_ruler_8k or include_govreport_long or include_long_context_extras:
+        capable, reason = long_context_capability(config)
+        if not capable:
+            typer.echo(f"Omitting 8K long-context evaluations: {reason}", err=True)
     path = save_new_plan(config, force=force, append=append)
     counts = summarize_plan(plan_dir)
     typer.echo(f"Wrote {path}")
@@ -227,6 +267,7 @@ def create_external_plan(
     vllm_dtype: str = typer.Option("bfloat16", help="vLLM dtype."),
     vllm_max_model_len: int = typer.Option(4096, help="vLLM --max-model-len."),
     vllm_gpu_memory_utilization: float = typer.Option(0.9, help="vLLM --gpu-memory-utilization."),
+    min_gpu_free_mib: int = typer.Option(0, min=0, help="Do not start a GPU job until effective free memory reaches this MiB."),
     vllm_attention_backend: str = typer.Option("FLASH_ATTN", help="Attention backend passed to in-process vLLM standard evals."),
     vllm_trust_remote_code: bool = typer.Option(False, help="Pass --trust-remote-code to vLLM."),
     vllm_extra_args: str = typer.Option("", help="Extra shell-style args appended to vLLM server command."),
@@ -234,6 +275,7 @@ def create_external_plan(
     include_average: bool = typer.Option(True, help="Add a headline-average row after merges."),
     include_report: bool = typer.Option(False, help="Add docs report row; off by default for external baselines."),
     log_wandb: bool = typer.Option(True, help="Log merged metrics and averages to W&B."),
+    include_european_knowledge: bool = typer.Option(False, help="Include every EU-MMLU and 50 First Facts locale."),
     judge_model: str | None = typer.Option(None, help="Judge model for judged dfm-evals tasks."),
     judge_base_url: str | None = typer.Option(None, help="Judge base URL for judged dfm-evals tasks."),
     judge_server_model: str | None = typer.Option(None, help="Start one local Transformers judge server per judged DFM job from this model."),
@@ -243,6 +285,7 @@ def create_external_plan(
     judged_max_connections: int | None = typer.Option(4, help="Inspect max-connections for judged dfm-evals tasks."),
     judged_batch: int | None = typer.Option(16, help="Initial batch for judged DFM tasks; use none to derive from DFM batch/max-connections."),
     judged_vllm_gpu_memory_utilization: float | None = typer.Option(0.18, help="Per-judged-task vLLM GPU memory utilization; use none to inherit global vLLM setting."),
+    judged_min_gpu_free_mib: int | None = typer.Option(None, min=0, help="Per-judged-task effective free-memory gate in MiB; inherit the global gate when omitted."),
     govreport_max_report_chars: int | None = typer.Option(9000, help="GovReport max_report_chars task override; use none to rely on the dfm-evals config."),
     append: bool = typer.Option(False, help="Append this model subgraph to an existing plan."),
     force: bool = typer.Option(False, help="Overwrite an existing plan.tsv."),
@@ -260,6 +303,7 @@ def create_external_plan(
         wandb_run_name=wandb_run_name,
         model_prefix=served_model_name,
         run_euroeval=run_euroeval,
+        include_european_knowledge=include_european_knowledge,
         standard_config=standard_config,
         queue_order=queue_order,
         dfm_ifeval_shards=dfm_ifeval_shards,
@@ -279,6 +323,7 @@ def create_external_plan(
         vllm_dtype=vllm_dtype,
         vllm_max_model_len=vllm_max_model_len,
         vllm_gpu_memory_utilization=vllm_gpu_memory_utilization,
+        min_gpu_free_mib=min_gpu_free_mib,
         vllm_attention_backend=vllm_attention_backend,
         vllm_trust_remote_code=vllm_trust_remote_code,
         vllm_extra_args=vllm_extra_args,
@@ -294,6 +339,7 @@ def create_external_plan(
         judged_max_connections=judged_max_connections,
         judged_batch=judged_batch,
         judged_vllm_gpu_memory_utilization=judged_vllm_gpu_memory_utilization,
+        judged_min_gpu_free_mib=judged_min_gpu_free_mib,
         govreport_max_report_chars=govreport_max_report_chars,
     )
     path = save_new_plan(config, force=force, append=append)
@@ -307,6 +353,133 @@ def create_external_plan(
 def summary(plan_dir: Path = typer.Option(..., help="Directory containing plan.tsv.")) -> None:
     for key, value in sorted(summarize_plan(plan_dir).items()):
         typer.echo(f"{key}\t{value}")
+
+
+def append_jobs(plan_dir: Path, additions: list[Job]) -> None:
+    path = plan_path(plan_dir)
+    with PlanLock(plan_dir, exclusive=True):
+        jobs = read_plan(path)
+        existing = {job.job_id for job in jobs}
+        duplicates = sorted(existing & {job.job_id for job in additions})
+        if duplicates:
+            raise typer.BadParameter(f"job ids already exist: {', '.join(duplicates)}")
+        write_plan(path, [*jobs, *additions])
+
+
+@plan_app.command("add-eval-release")
+def add_eval_release(
+    plan_dir: Path = typer.Option(..., help="Directory containing plan.tsv."),
+    checkpoint_tag: str = typer.Option(..., help="Eval checkpoint tag whose GPU jobs must become terminal."),
+    barrier_job_id: str = typer.Option(..., help="Job id for the terminal barrier."),
+    teardown_job_id: str = typer.Option(..., help="Job id for persistent-server teardown."),
+) -> None:
+    path = plan_path(plan_dir)
+    with PlanLock(plan_dir, exclusive=True):
+        jobs = read_plan(path)
+        eval_actions = {
+            Action.EVAL_STANDARD,
+            Action.EVAL_DFM,
+            Action.EVAL_DFM_IFEVAL,
+            Action.EVAL_EUROEVAL,
+            Action.EVAL_EUROEVAL_BATCHED_IFEVAL,
+        }
+        eval_ids = tuple(
+            job.job_id
+            for job in jobs
+            if job.action in eval_actions
+            and str(job.metadata.get("ckpt_tag")) == checkpoint_tag
+        )
+        if not eval_ids:
+            raise typer.BadParameter(f"no GPU eval rows found for checkpoint {checkpoint_tag}")
+        existing = {job.job_id for job in jobs}
+        if barrier_job_id in existing or teardown_job_id in existing:
+            raise typer.BadParameter("barrier or teardown job id already exists")
+        common_metadata = {
+            "checkpoint_tag": checkpoint_tag,
+            "eval_gpu_job_count": len(eval_ids),
+        }
+        jobs.extend(
+            [
+                Job(
+                    job_id=barrier_job_id,
+                    action=Action.TERMINAL_BARRIER,
+                    family="campaign",
+                    name=f"{checkpoint_tag}_evals_terminal",
+                    deps=eval_ids,
+                    deps_mode="terminal",
+                    max_retries=0,
+                    log_dir=str(plan_dir),
+                    metadata=common_metadata,
+                ),
+                Job(
+                    job_id=teardown_job_id,
+                    action=Action.TEARDOWN_EVAL,
+                    family="campaign",
+                    name=f"{checkpoint_tag}_eval_teardown",
+                    deps=(barrier_job_id,),
+                    max_retries=0,
+                    log_dir=str(plan_dir),
+                    metadata=common_metadata,
+                ),
+            ]
+        )
+        write_plan(path, jobs)
+    typer.echo(
+        f"added_eval_release\tcheckpoint={checkpoint_tag}\tevals={len(eval_ids)}"
+        f"\tbarrier={barrier_job_id}\tteardown={teardown_job_id}"
+    )
+
+
+@plan_app.command("add-training")
+def add_training(
+    plan_dir: Path = typer.Option(..., help="Directory containing plan.tsv."),
+    job_id: str = typer.Option(..., help="Unique training job id."),
+    stop_after_step: int = typer.Option(..., min=1, help="Exact global optimizer step to checkpoint and stop."),
+    command: str = typer.Option(..., help="Training command; stop_after_step is replaced/appended automatically."),
+    checkpoint_path: Path = typer.Option(..., help="Training checkpoint directory."),
+    log_dir: Path = typer.Option(..., help="Segment log directory."),
+    deps: str = typer.Option("", help="Comma-separated prerequisite job ids, normally an eval teardown row."),
+    resume_from_tag: str | None = typer.Option(None, help="Verified checkpoint tag to inject as the resume source."),
+    completion_checkpoint_tag: str | None = typer.Option(
+        None,
+        help="Alternative checkpoint accepted when training exhausts an epoch before the estimated stop step.",
+    ),
+    workdir: Path = typer.Option(Path.cwd(), help="Working directory for the training command."),
+    checkpoint_carry_ranks: int = typer.Option(8, min=1, help="Required carry files in the completed checkpoint."),
+    min_gpu_free_mib: int = typer.Option(0, min=0, help="Required effective free memory on every scheduler GPU."),
+    max_retries: int = typer.Option(0, min=0, help="Training retries after the first attempt."),
+) -> None:
+    dependency_ids = tuple(part.strip() for part in deps.split(",") if part.strip())
+    append_jobs(
+        plan_dir,
+        [
+            Job(
+                job_id=job_id,
+                action=Action.TRAIN_UNTIL_STEP,
+                family="training",
+                name=f"step_{stop_after_step}",
+                deps=dependency_ids,
+                max_retries=max_retries,
+                gpu_policy="all",
+                log_dir=str(log_dir),
+                metadata={
+                    "command": command,
+                    "stop_after_step": stop_after_step,
+                    "ckpt_path": str(checkpoint_path),
+                    "ckpt_tag": f"step_{stop_after_step}",
+                    "checkpoint_carry_ranks": checkpoint_carry_ranks,
+                    "min_gpu_free_mib": min_gpu_free_mib,
+                    "workdir": str(workdir),
+                    "resume_from_tag": resume_from_tag,
+                    "completion_checkpoint_tag": completion_checkpoint_tag,
+                },
+            )
+        ],
+    )
+    typer.echo(
+        f"added_training\tjob={job_id}\tstop_after_step={stop_after_step}"
+        f"\tdeps={','.join(dependency_ids)}"
+    )
 
 
 @plan_app.command("set-batch")
@@ -417,7 +590,7 @@ def list_jobs(
         jobs = [job for job in jobs if job.status.value == status]
     if family:
         jobs = [job for job in jobs if job.family == family]
-    typer.echo("job_id\taction\tfamily\tname\tshard\tshards\tbatch\tstatus\tattempt\tdeps")
+    typer.echo("job_id\taction\tfamily\tname\tshard\tshards\tbatch\tstatus\tattempt\tdeps_mode\tdeps")
     for job in jobs[:limit]:
         typer.echo(
             "\t".join(
@@ -431,6 +604,7 @@ def list_jobs(
                     "" if job.initial_batch is None else str(job.initial_batch),
                     job.status.value,
                     str(job.attempt),
+                    job.deps_mode,
                     ",".join(job.deps),
                 ]
             )
@@ -459,12 +633,246 @@ def reset_running(
     typer.echo(f"reset_running_jobs\t{changed}")
 
 
+@cluster_app.command("coordinator")
+def cluster_coordinator(
+    plan_dir: Path = typer.Option(..., help="Directory containing plan.tsv."),
+    bind_host: str = typer.Option("0.0.0.0", help="Private interface/address to bind."),
+    port: int = typer.Option(8765, min=1, max=65535),
+    expected_nodes: int = typer.Option(0, min=0, help="Required fresh workers before training; 0 disables the count gate."),
+    worker_ttl: float = typer.Option(30.0, min=5.0),
+    persistent_vllm: bool = typer.Option(True, help="Workers should retain compatible vLLM servers."),
+) -> None:
+    coordinator = ClusterCoordinator(
+        plan_dir,
+        bind_host=bind_host,
+        port=port,
+        expected_nodes=expected_nodes,
+        worker_ttl=worker_ttl,
+        persistent_vllm=persistent_vllm,
+    )
+    install_signal_handlers(coordinator.stop_event)
+    typer.echo(
+        f"coordinator\tbind={bind_host}:{port}\ttoken_file={plan_dir / 'cluster.token'}"
+    )
+    coordinator.run()
+
+
+@cluster_app.command("worker")
+def cluster_worker(
+    coordinator_url: str = typer.Option(...),
+    token_file: Path = typer.Option(..., exists=True, readable=True),
+    plan_dir: Path = typer.Option(...),
+    node_id: str = typer.Option(...),
+    gpus: str = typer.Option("0,1,2,3,4,5,6,7"),
+    workdir: Path = typer.Option(Path.cwd()),
+    environment: str = typer.Option(""),
+    persistent_vllm: bool = typer.Option(True),
+    poll_interval: float = typer.Option(1.0, min=0.2),
+    heartbeat_interval: float = typer.Option(5.0, min=1.0),
+) -> None:
+    worker = ClusterWorker(
+        coordinator_url=coordinator_url,
+        token=read_cluster_token(token_file),
+        plan_dir=plan_dir,
+        node_id=node_id,
+        gpus=parse_gpus(gpus),
+        workdir=workdir,
+        environment=environment,
+        persistent_vllm=persistent_vllm,
+        poll_interval=poll_interval,
+        heartbeat_interval=heartbeat_interval,
+    )
+    install_signal_handlers(worker.stop_event)
+    worker.run()
+
+
+@cluster_app.command("launch-workers")
+def cluster_launch_workers(
+    hostfile: Path = typer.Option(..., exists=True, readable=True),
+    coordinator_url: str = typer.Option(...),
+    token_file: Path = typer.Option(..., exists=True, readable=True),
+    plan_dir: Path = typer.Option(...),
+    workdir: Path = typer.Option(Path.cwd()),
+    python_env: Path = typer.Option(Path("/home/ucloud/miniforge3/envs/hrm")),
+    gpus: str = typer.Option("0,1,2,3,4,5,6,7"),
+    persistent_vllm: bool = typer.Option(True),
+) -> None:
+    launches = launch_workers(
+        hostfile=hostfile,
+        coordinator_url=coordinator_url,
+        token_path=token_file,
+        plan_dir=plan_dir,
+        workdir=workdir,
+        python_env=python_env,
+        gpus=gpus,
+        persistent_vllm=persistent_vllm,
+    )
+    for launch in launches:
+        typer.echo(
+            f"worker_started\tnode={launch.node_id}\thost={launch.host}\tpid={launch.pid}\tlog={launch.log_path}"
+        )
+
+
+@cluster_app.command("stop-workers")
+def cluster_stop_workers(
+    plan_dir: Path = typer.Option(...),
+    force: bool = typer.Option(False, help="Send KILL instead of TERM to exact recorded worker process groups."),
+) -> None:
+    for worker in stop_workers(plan_dir, force=force):
+        typer.echo(f"worker_stopped\t{worker}")
+
+
+@cluster_app.command("status")
+def cluster_status(plan_dir: Path = typer.Option(...)) -> None:
+    typer.echo(cluster_status_text(plan_dir))
+
+
+@cluster_app.command("monitor")
+def cluster_monitor(
+    plan_dir: Path = typer.Option(...),
+    interval: float = typer.Option(30.0, min=1.0),
+    once: bool = typer.Option(False),
+    rich: bool = typer.Option(True, "--rich/--no-rich"),
+) -> None:
+    if once:
+        if rich:
+            from rich.console import Console
+
+            Console().print(cluster_rich_renderable(plan_dir))
+        else:
+            typer.echo(cluster_status_text(plan_dir))
+        return
+    cluster_watch(plan_dir, interval=interval, rich=rich)
+
+
+@cluster_app.command("worker-drain")
+def cluster_worker_drain(
+    coordinator_url: str = typer.Option(...),
+    token_file: Path = typer.Option(..., exists=True, readable=True),
+    node_id: str = typer.Option(...),
+    drained: bool = typer.Option(True, "--drain/--undrain"),
+) -> None:
+    response = ClusterClient(coordinator_url, read_cluster_token(token_file)).request(
+        "/v1/admin/drain", {"node_id": node_id, "drained": drained}
+    )
+    typer.echo(json.dumps(response, sort_keys=True))
+
+
+@cluster_app.command("workers")
+def cluster_workers(plan_dir: Path = typer.Option(...)) -> None:
+    snapshot = read_cluster_snapshot(plan_dir)
+    now_ts = time.time()
+    for node_id, worker in sorted(snapshot.get("workers", {}).items()):
+        age = now_ts - float(worker.get("last_heartbeat", 0))
+        typer.echo(
+            f"{node_id}\thost={worker.get('hostname')}\tage={age:.1f}s\t"
+            f"gpus={len(worker.get('gpus', {}))}\tdrained={worker.get('drained')}\t"
+            f"active={len(worker.get('active_leases', []))}"
+        )
+
+
+@cluster_app.command("stop")
+def cluster_stop(plan_dir: Path = typer.Option(...)) -> None:
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    stop_request_path(plan_dir).write_text(
+        json.dumps(
+            {
+                "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "pid": os.getpid(),
+                "scope": "cluster",
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    typer.echo(f"cluster_stop_requested\t{stop_request_path(plan_dir)}")
+
+
+@cluster_app.command("clear-stop")
+def cluster_clear_stop(plan_dir: Path = typer.Option(...)) -> None:
+    stop_request_path(plan_dir).unlink(missing_ok=True)
+    typer.echo("cluster_stop_request_cleared")
+
+
+@cluster_app.command("abort")
+def cluster_abort(plan_dir: Path = typer.Option(...)) -> None:
+    cluster_stop(plan_dir)
+    for worker in stop_workers(plan_dir, force=True):
+        typer.echo(f"worker_killed\t{worker}")
+
+
 @app.command("run")
 def run(
     plan_dir: Path = typer.Option(..., help="Directory containing plan.tsv."),
     gpus: str = typer.Option("0,1,2,3,4,5,6,7", help="Comma-separated GPU ids."),
+    persistent_vllm: bool = typer.Option(
+        False,
+        help="Demand-start and reuse compatible vLLM servers on each GPU.",
+    ),
+    backend: str = typer.Option("tsv", help="tsv (legacy) or sqlite (request-shared, opt-in)."),
+    eval_worker_config: Path | None = typer.Option(None, help="Authenticated remote eval workers for the SQLite coordinator."),
+    cpu_cores: int = typer.Option(256, min=1, help="Node CPU budget, capped by process affinity."),
+    reserve_cores: int = typer.Option(8, min=0, help="CPUs reserved for model servers."),
+    client_cpu_cores: int = typer.Option(2, min=1, help="Default CPU lease per client; metadata cpu_cores overrides."),
+    max_clients: int = typer.Option(128, min=1, help="Concurrent clients, not inference requests."),
+    server_concurrency: int = typer.Option(1024, min=1, help="Shared server max sequences unless explicitly configured."),
 ) -> None:
-    Runner(plan_dir, parse_gpus(gpus)).run()
+    if backend not in {"tsv", "sqlite"}:
+        raise typer.BadParameter("backend must be tsv or sqlite")
+    if backend == "sqlite":
+        from .cpu_budget import CpuBudget
+        from .database_runner import DatabaseRunner
+        from .shared_pool import SharedServerPool
+        from .store import SQLiteJobStore, _validate_graph
+
+        database = plan_database(plan_path(plan_dir))
+        if database is None:
+            raise typer.BadParameter("Import the stopped plan using database import first")
+        if not persistent_vllm:
+            raise typer.BadParameter("SQLite request sharing requires --persistent-vllm")
+        _validate_graph(SQLiteJobStore(database).load_jobs())
+        budget = CpuBudget(cpu_cores, reserve_cores)
+        affinity = tuple(sorted(set(budget.affinity_core_ids) - set(budget.worker_core_ids)))
+        if not affinity or budget.capacity < client_cpu_cores:
+            raise typer.BadParameter("Reserve server CPUs and enough CPUs for at least one client")
+        pool = SharedServerPool(plan_dir, parse_gpus(gpus), event=typer.echo,
+                                max_requests_per_gpu=server_concurrency,
+                                server_affinity=affinity)
+        if eval_worker_config is not None:
+            from .distributed_pool import DistributedServerPool, RemoteEvalNode
+            from .cluster_protocol import ClusterClient, read_cluster_token
+            config = json.loads(eval_worker_config.read_text())
+            remotes = [RemoteEvalNode(w['node_id'], ClusterClient(w['url'], read_cluster_token(Path(w['token_file']))),
+                                     config['owner']) for w in config['workers']]
+            if not remotes:
+                raise typer.BadParameter('Worker config must contain at least one remote node')
+            pool = DistributedServerPool(pool, remotes, node_id=config['local_node'])
+        runner = DatabaseRunner(plan_dir, SQLiteJobStore(database), parse_gpus(gpus), pool,
+                                cpu_budget=budget, max_clients=max_clients,
+                                client_cpu_cores=client_cpu_cores, event=typer.echo)
+        previous = {}
+        def request_stop(_signum, _frame):
+            runner.request_stop()
+        try:
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                previous[signum] = signal.signal(signum, request_stop)
+            previous[signal.SIGUSR1] = signal.signal(signal.SIGUSR1, lambda *_: runner.request_recovery_handoff())
+            result = runner.run()
+            runner.store.export_tsv(plan_dir / "plan.snapshot.tsv")
+            typer.echo(f"database_runner\t{result}")
+        finally:
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
+            pool.shutdown()
+        return
+    if eval_worker_config is not None:
+        raise typer.BadParameter("Remote eval workers require --backend sqlite")
+    Runner(
+        plan_dir,
+        parse_gpus(gpus),
+        persistent_vllm=persistent_vllm,
+    ).run()
 
 
 @app.command("stop")
@@ -523,10 +931,40 @@ def monitor(
     gpus: str = typer.Option("0,1,2,3,4,5,6,7", help="Comma-separated GPU ids to show."),
     interval: float = typer.Option(5.0, min=0.5, help="Refresh interval in seconds."),
     once: bool = typer.Option(False, help="Print once and exit."),
+    rich: bool = typer.Option(False, "--rich", help="Use a Rich table/live display instead of plain text."),
 ) -> None:
     gpu_ids = parse_gpus(gpus)
+    if plan_database(plan_path(plan_dir)) is not None:
+        from .database_monitor import read_status, render_text, rich_status_renderable as database_rich
+        def render():
+            return database_rich(plan_dir, gpus=gpu_ids) if rich else render_text(read_status(plan_dir, gpus=gpu_ids))
+        if once:
+            if rich:
+                from rich.console import Console
+                Console().print(render())
+            else:
+                typer.echo(render())
+        elif rich:
+            from rich.live import Live
+            with Live(render(), auto_refresh=False, screen=True) as live:
+                while True:
+                    time.sleep(interval)
+                    live.update(render(), refresh=True)
+        else:
+            while True:
+                typer.echo(render())
+                time.sleep(interval)
+        return
     if once:
+        if rich:
+            from rich.console import Console
+
+            Console().print(rich_status_renderable(plan_dir, gpus=gpu_ids))
+            return
         typer.echo(status_text(plan_dir, gpus=gpu_ids))
+        return
+    if rich:
+        rich_watch(plan_dir, gpus=gpu_ids, interval=interval)
         return
     watch(plan_dir, gpus=gpu_ids, interval=interval)
 

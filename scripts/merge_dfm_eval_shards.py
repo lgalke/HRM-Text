@@ -6,10 +6,30 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import zipfile
 from collections import Counter
 from pathlib import Path
 from typing import Any
+
+try:
+    from scripts.dala_semantic import semantic_pairs
+except ModuleNotFoundError:
+    from dala_semantic import semantic_pairs
+
+
+def semantic_dala_metrics(samples, language):
+    pairs = semantic_pairs(samples, language)
+    n = len(pairs)
+    if not n:
+        raise ValueError('Empty acceptability results')
+    return {
+        'semantic_v1/macro_f1': macro_f1(pairs, ['correct', 'incorrect']),
+        'semantic_v1/mcc': mcc(pairs, ['correct', 'incorrect']),
+        'semantic_v1/accuracy': sum(t == p for t, p in pairs) / n,
+        'semantic_v1/invalid_rate': sum(p is None for _, p in pairs) / n,
+        'semantic_v1/n': float(n),
+    }
 
 
 def epoch_label(epoch: float) -> str:
@@ -17,17 +37,15 @@ def epoch_label(epoch: float) -> str:
 
 
 def iter_sample_records(paths: list[Path]):
-    seen_ids: set[str] = set()
-    for path in paths:
+    """Yield sample records from .eval zip files, disambiguating IDs across shards."""
+    for shard_idx, path in enumerate(paths):
         if not zipfile.is_zipfile(path):
             continue
         with zipfile.ZipFile(path) as zf:
             for name in sorted(n for n in zf.namelist() if n.startswith("samples/") and n.endswith(".json")):
                 record = json.loads(zf.read(name))
-                sample_id = str(record.get("id") or f"{path}:{name}")
-                if sample_id in seen_ids:
-                    raise ValueError(f"Duplicate sample id across shards: {sample_id}")
-                seen_ids.add(sample_id)
+                raw_id = str(record.get("id") or f"{path.stem}:{name}")
+                record["id"] = f"s{shard_idx}:{raw_id}"
                 yield record
 
 
@@ -169,15 +187,84 @@ def mcc(pairs: list[tuple[str, str | None]], labels: list[str]) -> float:
 
 
 def task_metrics(task: str, samples: list[dict[str, Any]]) -> dict[str, float]:
+    if task in ("ult_daisy", "ult_angry_tweets", "ult_hellaswag_da"):
+        expected = {"ult_daisy": 592, "ult_angry_tweets": 1047, "ult_hellaswag_da": 2048}
+        if len(samples) != expected[task] or any(s.get("error") for s in samples):
+            raise ValueError(f"Incomplete {task} samples")
+        key = "hellaswag_da_scorer" if task == "ult_hellaswag_da" else "ult_score"
+        scores = [s["scores"][key]["value"] for s in samples]
+        if not all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in scores):
+            raise ValueError(f"Invalid {task} scores")
+        avg, se = mean_stderr(scores)
+        return {"exact_match/mean" if task == "ult_daisy" else "accuracy": avg, "stderr": se}
+    if task.startswith(("eu_mmlu_", "first_facts_")):
+        names = ("choice",) if task.startswith("eu_mmlu_") else ("alias_exact", "fact_correct")
+        result = {}
+        for name in names:
+            if not samples or any(sample.get("scores", {}).get(name, {}).get("value") not in ("C", "I") for sample in samples):
+                raise ValueError(f"Incomplete {task} scores for {name}")
+            result.update(accuracy_from_values(samples, name))
+        return result
+    if re.fullmatch(r'(?:dala|gec_dala)_v2_[a-z]{2}(?:_[a-z]{2})?', task):
+        return task_metrics(task.replace('_v2_', '_', 1), samples)
+    # Multilingual tasks retain their language-specific output namespace while
+    # using the same sample-level aggregation as the Danish benchmark.
+    if re.fullmatch(r"dala_[a-z]{2}(?:_[a-z]{2})?", task):
+        pairs = pairs_from_metadata(samples, "linguistic-acceptability", invalid_as_none=True)
+        return {
+            "linguistic-acceptability/dfm_evals_macro_f1": macro_f1(pairs, ["correct", "incorrect"]),
+            "linguistic-acceptability/dfm_evals_mcc": mcc(pairs, ["correct", "incorrect"]),
+            "linguistic-acceptability/n": float(len(pairs)),
+            **semantic_dala_metrics(samples, task.removeprefix('dala_')),
+        }
+    if re.fullmatch(r"gec_dala_[a-z]{2}(?:_[a-z]{2})?", task):
+        return task_metrics("gec_dala", samples)
+    if task == "ruler_8k":
+        metrics = numeric_metrics(samples, "ruler_scorer", flatten_dict=False)
+        variants = sorted(
+            {
+                str((sample.get("metadata") or {}).get("variant"))
+                for sample in samples
+                if (sample.get("metadata") or {}).get("variant")
+            }
+        )
+        for variant in variants:
+            subset = [
+                sample
+                for sample in samples
+                if str((sample.get("metadata") or {}).get("variant")) == variant
+            ]
+            variant_metrics = numeric_metrics(subset, "ruler_scorer", flatten_dict=False)
+            for key, value in variant_metrics.items():
+                metrics[f"variant/{variant}/{key}"] = value
+        return metrics
     match task:
+        case "andersen_modernization":
+            return numeric_metrics(samples, "gleu", flatten_dict=False) | numeric_metrics(
+                samples, "chrf3pp", flatten_dict=False
+            )
         case "wmt24pp_en_da":
             return numeric_metrics(samples, "chrf3pp", flatten_dict=False)
         case "multi_wiki_qa":
             return numeric_metrics(samples, "multi_wiki_qa_scorer")
         case "gec_dala":
             return numeric_metrics(samples, "gec_dala_scorer")
-        case "govreport" | "nordjyllandnews":
+        case "govreport" | "govreport_long" | "nordjyllandnews":
             return numeric_metrics(samples, "summarization")
+        case (
+            "ruler_smoke"
+            | "ruler_8k"
+            | "longbench_en"
+            | "longalign_en"
+            | "longalign_da"
+            | "marathon"
+            | "qmsum_cleaned"
+            | "danish_summarization_eur_lex"
+            | "danish_summarization"
+        ):
+            return numeric_metrics(samples, "ruler_scorer", flatten_dict=False) | numeric_metrics(
+                samples, "long_context_scorer", flatten_dict=False
+            )
         case "piqa":
             return accuracy_from_values(samples, "piqa_scorer")
         case "danish_citizen_tests":
@@ -192,8 +279,18 @@ def task_metrics(task: str, samples: list[dict[str, Any]]) -> dict[str, float]:
                 "linguistic-acceptability/dfm_evals_macro_f1": macro_f1(pairs, ["correct", "incorrect"]),
                 "linguistic-acceptability/dfm_evals_mcc": mcc(pairs, ["correct", "incorrect"]),
                 "linguistic-acceptability/n": float(len(pairs)),
+                **semantic_dala_metrics(samples, 'da'),
             }
         case "generative_talemaader":
+            versioned = "model_graded_fact_v2"
+            if any(versioned in sample.get("scores", {}) for sample in samples):
+                values = [sample.get("scores", {}).get(versioned, {}).get("value") for sample in samples]
+                if any(type(value) not in (int, float) or value not in (0, 0.5, 1) for value in values):
+                    raise ValueError("Incomplete or mixed-version Talemaader judgments")
+                mean, se = mean_stderr(values)
+                return {f"{versioned}/accuracy": mean,
+                        f"{versioned}/accuracy_stderr": se,
+                        f"{versioned}/n": float(len(values))}
             return accuracy_from_values(samples, "model_graded_fact", partial_credit=True)
         case "humaneval":
             # inspect-evals HumanEval uses a verify scorer.
@@ -204,6 +301,34 @@ def task_metrics(task: str, samples: list[dict[str, Any]]) -> dict[str, float]:
             )
             scorer = "verify" if "verify" in scorer_names else (scorer_names.most_common(1)[0][0] if scorer_names else "verify")
             return accuracy_from_values(samples, scorer)
+        case "arc_easy" | "arc_challenge" | "commonsense_qa" | "hellaswag" | "piqa_en" | "winogrande" | "openbookqa" | "socialiqa":
+            return accuracy_from_values(samples, "choice")
+        case "boolq":
+            return accuracy_from_values(samples, "pattern")
+        case "squad" | "drop" | "coqa" | "nq_open" | "triviaqa":
+            return numeric_metrics(samples, "f1", flatten_dict=False) | numeric_metrics(samples, "exact", flatten_dict=False)
+        case "humaneval_plus" | "mbpp" | "mbpp_plus":
+            scorer_names = Counter(
+                scorer
+                for sample in samples
+                for scorer in (sample.get("scores") or {}).keys()
+            )
+            scorer = "verify" if "verify" in scorer_names else (scorer_names.most_common(1)[0][0] if scorer_names else "verify")
+            return accuracy_from_values(samples, scorer)
+        case "mmlu_pro":
+            return accuracy_from_values(samples, "choice")
+        case "agieval":
+            scorer_names = Counter(
+                scorer
+                for sample in samples
+                for scorer in (sample.get("scores") or {}).keys()
+            )
+            if "choice" in scorer_names:
+                return accuracy_from_values(samples, "choice")
+            scorer = scorer_names.most_common(1)[0][0] if scorer_names else "choice"
+            return accuracy_from_values(samples, scorer)
+        case "bbh":
+            return accuracy_from_values(samples, "bbh_scorer")
         case _:
             raise ValueError(f"Unsupported DFM task merge: {task}")
 
@@ -238,6 +363,7 @@ def main() -> None:
     logged_metrics = {f"{args.prefix}/{task_name}/{key}": value for key, value in metrics.items()}
     payload = {
         "epoch": args.epoch,
+        "step": args.step,
         "num_samples": len(samples),
         "metrics": logged_metrics,
         "inputs": [str(path) for path in args.eval],
@@ -248,31 +374,40 @@ def main() -> None:
     print(json.dumps(payload, indent=2, sort_keys=True))
 
     if args.log_wandb:
-        if not (args.project and args.run_id and args.run_name):
-            raise ValueError("--project, --run-id, and --run-name are required with --log-wandb.")
-        import wandb
+        try:
+            from wandb_writer_lock import wandb_writer_lock
+        except ModuleNotFoundError:
+            from scripts.wandb_writer_lock import wandb_writer_lock
 
-        run = wandb.init(project=args.project, id=args.run_id, name=args.run_name, resume="allow")
-        assert run is not None
-        epoch_key = f"{args.prefix}/epoch"
-        wandb.define_metric(epoch_key)
-        wandb.define_metric(f"{args.prefix}/*", step_metric=epoch_key)
-        row = {epoch_key: args.epoch, **logged_metrics}
-        train_step_key = f"{args.prefix}/train_step"
-        if args.step is not None:
-            wandb.define_metric(train_step_key)
-            row[train_step_key] = args.step
-        wandb.log(row, commit=True)
-        summary = {epoch_key: args.epoch, f"{args.prefix}/last_epoch": args.epoch}
-        if args.step is not None:
-            summary[train_step_key] = args.step
-            summary[f"{args.prefix}/last_train_step"] = args.step
-        label = epoch_label(args.epoch)
-        for key, value in logged_metrics.items():
-            summary[key] = value
-            summary[f"{key}/epoch_{label}"] = value
-        run.summary.update(summary)
-        wandb.finish()
+        with wandb_writer_lock(args.run_id):
+            if not (args.project and args.run_id and args.run_name):
+                raise ValueError("--project, --run-id, and --run-name are required with --log-wandb.")
+            import wandb
+
+            run = wandb.init(project=args.project, id=args.run_id, name=args.run_name, resume="allow")
+            assert run is not None
+            epoch_key = f"{args.prefix}/epoch"
+            wandb.define_metric(epoch_key)
+            wandb.define_metric(f"{args.prefix}/*", step_metric=epoch_key)
+            row = {epoch_key: args.epoch, **logged_metrics}
+            train_step_key = f"{args.prefix}/train_step"
+            if args.step is not None:
+                wandb.define_metric(train_step_key)
+                row[train_step_key] = args.step
+            from log_dfm5_headline_averages import define_present_headline_metrics
+
+            define_present_headline_metrics(wandb, row, epoch_key=epoch_key)
+            wandb.log(row, commit=True)
+            summary = {epoch_key: args.epoch, f"{args.prefix}/last_epoch": args.epoch}
+            if args.step is not None:
+                summary[train_step_key] = args.step
+                summary[f"{args.prefix}/last_train_step"] = args.step
+            label = epoch_label(args.epoch)
+            for key, value in logged_metrics.items():
+                summary[key] = value
+                summary[f"{key}/epoch_{label}"] = value
+            run.summary.update(summary)
+            wandb.finish()
 
 
 if __name__ == "__main__":

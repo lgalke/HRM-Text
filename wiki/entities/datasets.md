@@ -1,8 +1,63 @@
+---
+type: Dataset Catalog
+title: Dataset Entities
+description: Inventory of datasets, source policy, and conversion decisions.
+tags: [datasets, catalog, conversion]
+status: stable
+last_updated: 2026-10-07
+confidence: medium
+---
 # Dataset Entities
 
-Last updated: 2026-06-01  
-Confidence: medium  
-Scope: Dataset inventory and conversion policy.
+## BAAI Access Candidates — 2026-10-07
+
+User-selected candidates are [COIG-PC](https://huggingface.co/datasets/BAAI/COIG-PC)
+for Chinese instruction data and
+[IndustryCorpus2](https://huggingface.co/datasets/BAAI/IndustryCorpus2)
+for potential domain-specific grounding, subject to
+[source filtering](/pages/source-filtering.md). Access is not admission to the
+training mix. Skip requests for broad web corpora and audio/multimodal datasets
+in this access round.
+
+Use University of Southern Denmark and Denmark in access forms. The user
+reported that an HF token does not authenticate these browser forms; a logged-in
+Firefox session was available and both forms were inspected on 2026-10-07.
+COIG-PC requires name, affiliation, country, license acknowledgement and a
+non-commercial-only agreement. IndustryCorpus2 requires organization, country
+and agreement not to conduct experiments that harm human subjects. Both forms
+state that the HF email and username are shared with repository authors.
+
+Initial status (superseded by the browser observation below on 2026-10-07):
+affiliation/country fields prepared; neither form submitted by the agent.
+Follow-up: IndustryCorpus2 now visibly reports access granted; the agent did
+not submit its form. The user supplied Peter Schneider-Kamp as the name;
+COIG-PC's browser form already contains that name, the affiliation and country,
+and a checked non-commercial agreement. Its final Acknowledge license button
+remained present; submission confirmation was pending at that observation.
+Final status, 2026-10-07: after the user's explicit confirmation, the agent
+clicked COIG-PC's Acknowledge license. Reopening its page verified "You have
+been granted access to this dataset." Both candidates now have browser-verified
+access; no dataset downloads or training admission were performed in this task.
+IndustryCorpus2's card describes broad aggregated sources including Pile,
+BigCode and OpenWebMath; any later use requires component-level selection.
+
+## Local Andersen Modernization
+
+- `/work/dfm/andersen/pairs_chunked_train.jsonl`
+  - Status: include in DFM10 at repeat 20.
+  - Conversion: already formatted as `system`/`user`/`assistant` messages and
+    rendered with the Gemma 4 native chat template.
+  - Rows: 1,068; 1,205,157 unique rendered tokens; about 24.10M tokens per
+    DFM10 epoch after repetition.
+- `/work/dfm/andersen/pairs_chunked_val.jsonl`
+  - Status: evaluation only; never include in training tokenization.
+  - Rows: 119 paragraph chunks.
+  - Evaluation: zero-shot modernization with sentence GLEU and chrF3++.
+  - Caveat: keys are disjoint, but all 71 validation story IDs also occur with
+    different chunks in training.
+
+See [DFM10 Plan](/pages/dfm10-plan.md) for hashes, commands, and verified
+pipeline state.
 
 ## Raw Continuation
 
@@ -59,6 +114,30 @@ Scope: Dataset inventory and conversion policy.
     PII/GDPR risk. Project decision on 2026-06-01: keep it in the mix with the
     existing tight cap and prioritize it for later PII scrubbing rather than
     excluding it now.
+  - Audit-evidence reconstruction, 2026-08-17: the exact aggregate counts are
+    preserved in repository history (introduced by commit `332260d`) and in
+    the DFM4 policy notes, and the scanned 99,688-row source remains available
+    at `data/downloads/datasets/synquid_wildchat_100k_qwen_messages/data/train.jsonl`.
+    No original scan script, regex specification, matched-row manifest, or
+    removal report was found in the repository. A fresh broad-regex check of
+    all user turns reproduced the scale but not the exact historical counts
+    (`64` email-like, `2,067` phone-like, and `1,794` URL rows). Therefore the
+    2026-06-01 result is evidence of risk screening, not a reproducible
+    anonymisation/PII-removal audit or proof that retained rows are PII-free.
+  - Upstream consent evidence: the WildChat paper reports affirmative opt-in
+    before use of its public GPT-3.5/GPT-4 chatbot. Its two-step flow disclosed
+    collection of chats and technical data; use for research, service
+    improvement, and product development; third-party sharing/publication; and
+    retention, followed by a separate confirmation for publication/sharing.
+    The paper's summary does not separately state "training arbitrary
+    third-party models." Treat this as evidence of collection/use/publication
+    consent, but not by itself as a conclusive GDPR determination or
+    unambiguous purpose-specific consent for this project's model training.
+    Project decision, 2026-08-17: accept the documented affirmative consent as
+    express permission for the current research model training. This resolves
+    the source-expression permission question for this use; it does not waive
+    GDPR data-minimisation, PII screening, security, retention, or data-subject
+    rights obligations.
   - Sampling: `data_io/prefix_config_dfm4.yaml` currently caps
     `synquid_wildchat_100k_qwen_messages__` at `50,000` rows per file.
   - Confidence: high for access/schema/local scan; medium for final inclusion.
@@ -122,7 +201,8 @@ Excluded by default:
 - Raw Oliver Kinch corpora, because the current continuation policy allows only Danish DynaWord as raw text.
 - `oliverkinch/dsk-bt`, because the card describes non-public internal DSK source material and says it is not intended for public redistribution.
 - `oliverkinch/da-bird`, because it is better treated as a text-to-SQL benchmark/eval corpus than as SFT training data.
-- `oliverkinch/dynaword-no-bt`, because it is Norwegian.
+- `oliverkinch/dynaword-no-bt`, because it is Norwegian. Superseded for
+  multilingual DFM16 on 2026-10-27; see [DFM16 preparation](../pages/dfm16-plan.md).
 
 ## Dolci
 

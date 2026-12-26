@@ -1,0 +1,77 @@
+name: DFM Mimir desktop packages
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_model:
+        description: Bundle official Mimir v1.5 Q4_K_M weights for release
+        type: boolean
+        default: false
+  push:
+    branches: ['codex/mimir-apple-mvp']
+    paths: ['native/app/**', 'native/runtime/**', 'native/mimir/**', 'llama.cpp', '.github/workflows/mimir-desktop.yml']
+  pull_request:
+    paths: ['native/app/**', 'native/runtime/**', 'native/mimir/**', 'llama.cpp', '.github/workflows/mimir-desktop.yml']
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: git submodule update --init llama.cpp
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Flutter archive extractor on Windows
+        if: runner.os == 'Windows'
+        run: choco install unzip --yes --no-progress
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.5'
+          channel: stable
+          cache: true
+      - name: Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libsecret-1-dev
+      - name: Test shared fallback policy
+        shell: bash
+        run: |
+          cmake -S native/runtime -B logs/policy -DMIMIR_BUILD_TESTS=ON -DGGML_METAL=OFF -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF
+          cmake --build logs/policy --config Release --target mimir-backend-policy-tests mimir-compaction-tests --parallel 2
+          ctest --test-dir logs/policy -C Release -R "backend-policy|compaction-planner" --output-on-failure
+      - name: Prepare import-only asset for Flutter tests
+        run: python -c "from pathlib import Path; Path('native/app/assets/model.gguf').touch()"
+      - name: Resolve Flutter dependencies
+        working-directory: native/app
+        run: |
+          flutter pub get
+          dart pub get --directory packages/mimir_api
+      - name: Check Flutter
+        working-directory: native/app
+        run: flutter analyze
+      - name: Host tests
+        working-directory: native/app
+        run: flutter test
+      - name: Download verified release weights
+        if: inputs.bundle_model
+        shell: bash
+        run: |
+          python - <<'PYCODE'
+          import hashlib, pathlib, urllib.request
+          p = pathlib.Path('logs/release-model.gguf')
+          p.parent.mkdir(exist_ok=True)
+          urllib.request.urlretrieve('https://huggingface.co/danish-foundation-models/DFM-Mimir-v1.5-GGUF/resolve/78f92c5f126ae7ad05e98fc210d5c9c0eec3da16/dfm-mimir-v1.5-q4_k_m.gguf', p)
+          with p.open('rb') as f:
+              assert hashlib.file_digest(f, 'sha256').hexdigest() == '38ecdf6303394b256037287f2caf9b334e6a20814fd07d11bdc24555dc5d01e6'
+          PYCODE
+      - name: Build portable CPU package
+        run: python native/app/tool/package_desktop.py ${{ inputs.bundle_model && '--model logs/release-model.gguf' || '--without-model' }} --output logs/packages
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mimir-${{ runner.os }}-cpu-${{ inputs.bundle_model && 'bundled' || 'import-only' }}
+          path: logs/packages/*

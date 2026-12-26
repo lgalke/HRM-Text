@@ -1,8 +1,13 @@
+---
+type: Policy
+title: Source Filtering
+description: Rules and implementation for filtering downloaded sources before conversion and tokenization.
+tags: [data, filtering, licensing, provenance]
+status: stable
+last_updated: 2026-08-18
+confidence: high
+---
 # Source Filtering
-
-Last updated: 2026-06-12
-Confidence: high  
-Scope: Filtering downloaded sources before conversion/tokenization.
 
 ## Files
 
@@ -28,6 +33,12 @@ research organisation, the working copyright basis is the DSM Directive Article
 ShareAlike, and benchmark adjacency are not blockers by themselves. GDPR/PII
 risk involving non-public persons remains the hard exclusion criterion.
 
+Refinement, 2026-08-16: this is not a blanket clearance of every source. Use a
+direct licence, public-domain/statutory status, or agreement first; Article 3
+is conditional and applies only to otherwise-uncovered content. The exhaustive
+DFM9 source-level triage and its component-review limitations are recorded in
+[DFM9 Copyright and EU TDM Review](/pages/dfm9-copyright-tdm-review.md).
+
 Denied by exact/pattern rules:
 
 - `sapient_cleaned/data/Platypus/reclor.jsonl`
@@ -47,6 +58,14 @@ Allow overrides run before deny patterns. They remain in the config for
 documentation and for exact source recovery, but broad FLAN/Tasksource are no
 longer denied solely because they are aggregators.
 
+Superseding implementation clarification, 2026-08-18: the filter is
+default-allow after its override and deny checks. The lists below are therefore
+not exhaustive allowlists. DFM9 actually samples 3,644 non-factual FLAN files
+and 161 Tasksource files; some retained Tasksource families are not named in
+the explicit overrides. Copyright treatment for the actual retained files is
+documented in [DFM9 Copyright and EU TDM Review](/pages/dfm9-copyright-tdm-review.md).
+Privacy and personal-data review remains separate.
+
 FLAN allow back:
 
 - math/science reasoning: `gsm8k`, `mathqa`, `aqua`, `qasc`, `openbookqa`, `sciq`, `strategyqa`, `quartz`
@@ -54,6 +73,15 @@ FLAN allow back:
 - DFM5 factual QA and lower-risk dialogue/role-play: `natural_questions_open`,
   `naturalquestion`, `dailydialog`, `daily_dialog`, `personachat`,
   `deal_or_no`, `casino`, `air_dialogue`, `wiki_dialog`, `dream`, `mutual`
+- DFM4 benchmark-adjacent additions (documented in `data-mix-policy.md` but
+  missing from this summary until 2026-08-07): `squad_v1`, `squad_v2`,
+  `squad1.1`, `squad2.0`, `trivia_qa`, `triviaqa`, `trivia_question`, `arc`,
+  `boolq`, `drop`, `race`, `anli`, `mnli`, `glue`, `superglue`, `coqa`, `quac`,
+  `ropes`, `openbookqa` (train), `sciq` (train), and additional commonsense
+  families. These have explicit allow overrides in `config/data/source_filter.yaml`
+  and are included in DFM8 training data with `max_per_file: 5000` sampling cap.
+- HotpotQA: passes filter by default inclusion (no deny pattern matches; no
+  allow override needed). 28 files in filtered_sources and tokenized_dfm8.
 
 Tasksource allow back:
 

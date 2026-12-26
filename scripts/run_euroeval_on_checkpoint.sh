@@ -176,6 +176,7 @@ run_euroeval_with_server_monitor() {
   (
     cd "${LOG_ROOT}"
     # shellcheck disable=SC2086
+    export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
     ${EUROEVAL_BIN} "${euroeval_args[@]}"
   ) > "${EUROEVAL_LOG}" 2>&1 &
   local client_pid="$!"
@@ -362,13 +363,15 @@ if [[ -n "${EVAL_STEP}" ]]; then
   step_args=(--step "${EVAL_STEP}")
 fi
 
+log_language_args=()
+while IFS= read -r -d '' arg; do log_language_args+=("$arg"); done < <(split_csv_args --language "${EUROEVAL_LANGUAGES}")
+
 "${PYTHON_BIN}" scripts/log_euroeval_to_wandb.py \
   --results "${RESULTS_FILE}" \
   --epoch "${EVAL_EPOCH}" \
   "${step_args[@]}" \
   --output "${METRICS_FILE}" \
   --prefix "${EUROEVAL_PREFIX}" \
-  --language da \
-  --language en \
+  "${log_language_args[@]}" \
   "${wandb_args[@]}" \
   > "${LOG_ROOT}/merge_and_wandb_sync.log" 2>&1
